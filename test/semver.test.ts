@@ -188,3 +188,21 @@ describe("semver comparison and Safe Fix resolution", () => {
     });
   });
 });
+
+describe("Python prerelease spellings", () => {
+  it.each([
+    ["1.0alpha2", "1.0a2"],
+    ["1.0BETA", "1.0b0"],
+    ["1.0pre3", "1.0rc3"],
+    ["1.0preview4", "1.0c4"],
+  ])("treats %s and %s as the same version", (a, b) => {
+    expect(compareVersions(a, b)).toBe(0);
+    expect(compareVersions(b, a)).toBe(0);
+  });
+
+  it("compares the prerelease number after resolving aliases", () => {
+    expect(compareVersions("1.0alpha2", "1.0a10")).toBeLessThan(0);
+    expect(compareVersions("1.0pre3", "1.0rc2")).toBeGreaterThan(0);
+    expect(compareVersions("1.0.0-alpha.1", "1.0.0-a.1")).not.toBe(0);
+  });
+});

@@ -28,7 +28,15 @@ export interface SafeFixResult {
 const SEMVER_CORE_RE =
   /^(\d+)(?:\.(\d+))?(?:\.(\d+))?((?:\.\d+)*)(?:-(.+))?$/;
 const PEP440_PRE_RE =
-  /^(\d+)(?:\.(\d+))?(?:\.(\d+))?((?:\.\d+)*)(a|alpha|b|beta|rc|dev|pre)(\d*)$/i;
+  /^(\d+)(?:\.(\d+))?(?:\.(\d+))?((?:\.\d+)*)(a|alpha|b|beta|rc|c|dev|pre|preview)(\d*)$/i;
+
+const PEP440_ALIASES: Record<string, string> = {
+  alpha: "a",
+  beta: "b",
+  c: "rc",
+  pre: "rc",
+  preview: "rc",
+};
 
 function parsePrereleaseIdentifiers(pre: string): Array<number | string> {
   return pre
@@ -80,7 +88,9 @@ export function parseVersion(raw: string): ParsedVersion {
           .split(".")
           .map((n) => Number(n))
       : [];
-    const tag = pepMatch[5].toLowerCase();
+    // PEP 440 aliases apply to Python tags only. SemVer identifiers stay literal.
+    const spelling = pepMatch[5].toLowerCase();
+    const tag = PEP440_ALIASES[spelling] ?? spelling;
     const num = pepMatch[6] ? Number(pepMatch[6]) : 0;
     return {
       raw,
