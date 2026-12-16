@@ -47,6 +47,16 @@ describe("semver comparison and Safe Fix resolution", () => {
     expect(compareVersions("1.0rc1", "1.0.0")).toBeLessThan(0);
   });
 
+  it("orders numeric prerelease identifiers before text and shorter prefixes first", () => {
+    const versions = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0"];
+    for (const [i, lower] of versions.entries()) {
+      for (const higher of versions.slice(i + 1)) {
+        expect(compareVersions(lower, higher)).toBeLessThan(0);
+        expect(compareVersions(higher, lower)).toBeGreaterThan(0);
+      }
+    }
+  });
+
   it("computes max-of-fixes across multiple vulnerabilities", () => {
     const vulns: OsvVuln[] = [
       makeVuln("GHSA-1", "hono", [{ introduced: "0", fixed: "4.11.4" }], "HIGH"),
