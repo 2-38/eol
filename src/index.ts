@@ -306,12 +306,23 @@ export function createApp(options?: AppOptions) {
         ? pathname.slice(prefix.length)
         : "";
     const queryPkg = c.req.query("package")?.trim();
-    const rawPkg = queryPkg || pathPkg;
-    if (!rawPkg) {
+    let decodedPkg: string;
+    if (queryPkg) {
+      decodedPkg = queryPkg;
+    } else if (pathPkg) {
+      try {
+        decodedPkg = decodeURIComponent(pathPkg).trim();
+      } catch {
+        return c.json({ error: "Invalid percent-encoding in package name" }, 400);
+      }
+    } else {
       return c.json({ error: "Package name is required" }, 400);
     }
-    const md = wantsMarkdown(c.req.raw, rawPkg);
-    const pkg = stripMdSuffix(decodeURIComponent(rawPkg));
+    if (!decodedPkg) {
+      return c.json({ error: "Package name is required" }, 400);
+    }
+    const md = wantsMarkdown(c.req.raw, decodedPkg);
+    const pkg = stripMdSuffix(decodedPkg);
     const version = c.req.query("version")?.trim();
     const limit = parseIntParam(c.req.query("limit"), 10);
 
