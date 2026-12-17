@@ -612,4 +612,17 @@ describe("REST API endpoints & discovery", () => {
     });
     expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
   });
+
+  it("returns 400 on malformed percent-encoding and does not double-decode query package", async () => {
+    const malformed = await app.request("/v1/vulns/npm/%E0%A4%A");
+    expect(malformed.status).toBe(400);
+    const malformedBody = (await malformed.json()) as { error: string };
+    expect(malformedBody.error).toContain("Invalid");
+
+    const literalPercent = await app.request("/v1/vulns/npm/placeholder?package=foo%25bar");
+    expect(literalPercent.status).toBe(200);
+    const literalBody = (await literalPercent.json()) as { package: string; total: number };
+    expect(literalBody.package).toBe("foo%bar");
+    expect(literalBody.total).toBe(0);
+  });
 });
