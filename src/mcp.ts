@@ -236,7 +236,10 @@ export async function handleJsonRpcMessage(
   req: JsonRpcRequest,
   options?: { fetcher?: FetchLike; now?: Date },
 ): Promise<JsonRpcResponse | null> {
-  if (!req || typeof req !== "object" || req.jsonrpc !== "2.0" || !req.method) {
+  if (req?.id != null && typeof req.id !== "string" && typeof req.id !== "number") {
+    return err(null, -32600, "Invalid Request: invalid id");
+  }
+  if (!req || typeof req !== "object" || req.jsonrpc !== "2.0" || typeof req.method !== "string" || !req.method) {
     return err(req?.id ?? null, -32600, "Invalid Request");
   }
 
