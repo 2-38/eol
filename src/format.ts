@@ -231,6 +231,9 @@ export function formatAuditMarkdown(res: AuditResult): string {
           item.vulns.total,
         );
       }
+      if (!item.vulns.error && item.vulns.rangeNormalized && item.vulns.version) {
+        vulnCol += ` (base version only: \`${escapeCell(item.vulns.version)}\`)`;
+      }
     } else if (item.error) {
       eolStatus = escapeCell(item.error);
     }

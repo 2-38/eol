@@ -453,6 +453,7 @@ describe("MCP tools/list budget and tool execution", () => {
     expect(auditMd).toContain("EOL: **2**");
     expect(auditMd).toContain("Vulnerable items: **3**");
     expect(auditMd).toContain("| Safe Fix |");
+    expect(auditMd).toContain("base version only: `14.2.0`");
     expect(auditMd).not.toContain("| Top Fix |");
     expect(auditMd).toContain("| npm:hono | `4.6.0` | - | - | - | **2** (HIGH: 2) | `4.12.25` |");
     expect(auditMd).toContain("@hono/node-server");
