@@ -96,7 +96,7 @@ export function normalizeVersion(raw: string): NormalizedVersion {
   }
 
   // Handle space-separated comparator ranges like ">=18.0.0 <20.0.0" or ">= 14.2.0"
-  const rangeMatch = s.match(/^([~^]|>=|<=|==|>|<|=)\s*([^\s,]+)/);
+  const rangeMatch = s.match(/^(~=|[~^]|>=|<=|==|>|<|=)\s*([^\s,]+)/);
   if (rangeMatch) {
     s = rangeMatch[2];
     rangeNormalized = true;
