@@ -45,6 +45,12 @@ Read-only, token-efficient MCP server combining **endoflife.date API v1** (EOL/L
 - Semver prefixes (\`^\`, \`~\`, \`>=\`, \`v\`) are normalized automatically; prefer pinned lockfile versions when available for exact CVE matching.
 - For unknown product slugs, call \`search_products\` before retrying \`check_eol\`.
 - Report actionable upgrades: highlight **EOL** runtimes and **CRITICAL/HIGH** CVEs first, along with target LTS/latest cycle and the computed \`Safe Fix\` package version.
+
+## Feedback & Bug Reports
+
+If you encounter a bug, upstream error, or missing capability while using this MCP server, submit structured feedback via the public MCP at \`https://kan.2-38.com/mcp\` (\`get_feedback_challenge\` -> \`submit_feedback\` with \`project: "kandotrun/eol"\`).
+Docs & REST API: \`https://kan.2-38.com/feedback\` (EN: \`https://kan.2-38.com/en/feedback\`) / Agent skill: \`https://kan.2-38.com/SKILL.md\`.
+Do not include personal data, secrets, or API keys in feedback submissions.
 `;
 
 export interface SkillDescriptor {

@@ -96,6 +96,12 @@ export function createApp(options?: AppOptions) {
         },
         upstreams: [ENDOFLIFE_API_BASE, OSV_API_BASE],
         repository: "https://github.com/kandotrun/eol",
+        feedback: {
+          url: "https://kan.2-38.com/feedback",
+          skillUrl: "https://kan.2-38.com/SKILL.md",
+          mcpEndpoint: "https://kan.2-38.com/mcp",
+          project: "kandotrun/eol",
+        },
       });
     }
     return c.html(renderDocsHtml());

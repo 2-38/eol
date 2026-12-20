@@ -300,7 +300,8 @@ curl -sS -X POST "https://eol.2-38.com/v1/audit?format=md" \\
         <a href="/health">Health</a> &middot;
         <a href="/?format=json">API Directory (JSON)</a>
       </p>
-    </footer>
+        <p>Feedback / 要望・不具合報告: <a href="https://kan.2-38.com/feedback" target="_blank" rel="noopener noreferrer">kan.2-38.com/feedback</a>（AI エージェントは <a href="https://kan.2-38.com/SKILL.md" target="_blank" rel="noopener noreferrer">SKILL.md</a> / <code>https://kan.2-38.com/mcp</code>）</p>
+  </footer>
   </main>
   <script>
     function copyCode(btn) {
