@@ -10,7 +10,13 @@ import type { OsvVuln } from "../src/types.js";
 function makeVuln(
   id: string,
   pkg: string,
-  ranges: Array<{ introduced?: string; fixed?: string; last_affected?: string; type?: string }>,
+  ranges: Array<{
+    introduced?: string;
+    fixed?: string;
+    last_affected?: string;
+    limit?: string;
+    type?: string;
+  }>,
   severity = "HIGH",
 ): OsvVuln {
   return {
@@ -26,6 +32,7 @@ function makeVuln(
             ...(r.introduced ? [{ introduced: r.introduced }] : []),
             ...(r.fixed ? [{ fixed: r.fixed }] : []),
             ...(r.last_affected ? [{ last_affected: r.last_affected }] : []),
+            ...(r.limit ? [{ limit: r.limit }] : []),
           ],
         })),
       },
@@ -123,7 +130,7 @@ describe("semver comparison and Safe Fix resolution", () => {
         "next",
         [
           { introduced: "14.0.0", fixed: "14.2.35" },
-          { introduced: "15.0.0" }, // unfixed on 15.x
+          { introduced: "15.0.0", limit: "16.0.0" }, // unfixed on 15.x
           { introduced: "16.0.0", fixed: "16.0.2" },
         ],
         "HIGH",
@@ -214,5 +221,212 @@ describe("Python prerelease spellings", () => {
     expect(compareVersions("1.0alpha2", "1.0a10")).toBeLessThan(0);
     expect(compareVersions("1.0pre3", "1.0rc2")).toBeGreaterThan(0);
     expect(compareVersions("1.0.0-alpha.1", "1.0.0-a.1")).not.toBe(0);
+  });
+});
+
+describe("computeSafeFix unfixed, limit, and last_affected interval verification", () => {
+  it("reports an unfixed vulnerability when bumping to a higher branch enters an open-ended unfixed range", () => {
+    const vulns: OsvVuln[] = [
+      makeVuln("GHSA-unfixed-15x", "next", [
+        { introduced: "14.0.0", fixed: "14.2.35" },
+        { introduced: "15.0.0" },
+      ]),
+      makeVuln("GHSA-needs-15x-a", "next", [
+        { introduced: "0", fixed: "15.2.0" },
+      ]),
+      makeVuln("GHSA-needs-15x-b", "next", [
+        { introduced: "0", fixed: "15.2.0" },
+      ]),
+    ];
+
+    expect(computeSafeFix(vulns, "next", "npm", "14.2.0")).toEqual({
+      safeFix: "15.2.0",
+      unfixedCount: 1,
+    });
+  });
+
+  it("bumps past an explicitly bounded unfixed intermediate branch when a newer branch is fixed, and keeps truly open ranges open", () => {
+    const boundedBranchVulns: OsvVuln[] = [
+      makeVuln("GHSA-unfixed-15x-fixed-16x", "next", [
+        { introduced: "14.0.0", fixed: "14.2.35" },
+        { introduced: "15.0.0", limit: "16.0.0" },
+        { introduced: "16.0.0", fixed: "16.0.2" },
+      ]),
+      makeVuln("GHSA-needs-15x", "next", [
+        { introduced: "0", fixed: "15.2.0" },
+      ]),
+    ];
+
+    expect(computeSafeFix(boundedBranchVulns, "next", "npm", "14.2.0")).toEqual({
+      safeFix: "16.0.2",
+      unfixedCount: 0,
+    });
+
+    // Independent range without an explicit closing event stays open-ended per OSV spec
+    const unboundedBranchVulns: OsvVuln[] = [
+      makeVuln("GHSA-open-15x", "next", [
+        { introduced: "15.0.0" },
+        { introduced: "16.0.0", fixed: "16.0.2" },
+      ]),
+    ];
+    expect(computeSafeFix(unboundedBranchVulns, "next", "npm", "15.1.0")).toEqual({
+      safeFix: null,
+      unfixedCount: 1,
+    });
+  });
+
+  it("respects last_affected bounds on unfixed intervals", () => {
+    const vulnWithLastAffected = makeVuln("GHSA-last-affected", "next", [
+      { introduced: "14.0.0", fixed: "14.2.35" },
+      { introduced: "15.0.0", last_affected: "15.3.0" },
+    ]);
+
+    expect(
+      computeSafeFix(
+        [
+          vulnWithLastAffected,
+          makeVuln("GHSA-bump-inside-a", "next", [{ introduced: "0", fixed: "15.2.0" }]),
+          makeVuln("GHSA-bump-inside-b", "next", [{ introduced: "0", fixed: "15.2.0" }]),
+        ],
+        "next",
+        "npm",
+        "14.2.0",
+      ),
+    ).toEqual({
+      safeFix: "15.2.0",
+      unfixedCount: 1,
+    });
+
+    expect(
+      computeSafeFix(
+        [vulnWithLastAffected, makeVuln("GHSA-bump-past", "next", [{ introduced: "0", fixed: "15.4.0" }])],
+        "next",
+        "npm",
+        "14.2.0",
+      ),
+    ).toEqual({
+      safeFix: "15.4.0",
+      unfixedCount: 0,
+    });
+  });
+
+  it("does not recommend a fixed version that is immediately re-affected by an unfixed regression", () => {
+    const regressed: OsvVuln[] = [
+      makeVuln("GHSA-regressed", "demo", [
+        { introduced: "14.0.0", fixed: "14.2.5" },
+        { introduced: "14.2.5" },
+      ]),
+    ];
+    expect(computeSafeFix(regressed, "demo", "npm", "14.2.0")).toEqual({
+      safeFix: null,
+      unfixedCount: 1,
+    });
+
+    const regressedWithNewerBranchFix: OsvVuln[] = [
+      makeVuln("GHSA-regressed-then-fixed", "demo", [
+        { introduced: "14.0.0", fixed: "14.2.5" },
+        { introduced: "14.2.5", limit: "15.0.0" },
+        { introduced: "15.0.0", fixed: "15.0.1" },
+      ]),
+    ];
+    expect(computeSafeFix(regressedWithNewerBranchFix, "demo", "npm", "14.2.0")).toEqual({
+      safeFix: "15.0.1",
+      unfixedCount: 0,
+    });
+  });
+
+  it("respects explicit limit bounds without treating them as open-ended or reopening fixed ranges", () => {
+    const vulnWithLimit = makeVuln("GHSA-limit", "demo", [
+      { introduced: "1.0.0", limit: "1.5.0" },
+      { introduced: "0", fixed: "2.0.0" },
+    ]);
+
+    expect(computeSafeFix([vulnWithLimit], "demo", "npm", "1.2.0")).toEqual({
+      safeFix: "2.0.0",
+      unfixedCount: 0,
+    });
+
+    // A branch limit after a fixed event in the same range must not create an extra [0, limit) interval
+    const fixedWithBranchLimit: OsvVuln = {
+      id: "GHSA-fixed-with-limit",
+      summary: "Fixed before branch limit",
+      affected: [
+        {
+          package: { name: "demo", ecosystem: "npm" },
+          ranges: [
+            {
+              type: "SEMVER",
+              events: [
+                { introduced: "1.0.0" },
+                { fixed: "1.5.0" },
+                { limit: "2.0.0" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    expect(
+      computeSafeFix([fixedWithBranchLimit], "demo", "npm", "1.2.0"),
+    ).toEqual({
+      safeFix: "1.5.0",
+      unfixedCount: 0,
+    });
+  });
+
+  it("reconciles initially unfixable vulnerabilities and avoids unnecessary major bumps when a same-major fix clears all ranges", () => {
+    const vulns: OsvVuln[] = [
+      makeVuln("GHSA-last-affected-cleared", "demo", [
+        { introduced: "0", fixed: "1.2.0" },
+        { introduced: "1.2.0", last_affected: "1.5.0" },
+      ]),
+      makeVuln("GHSA-bump-past", "demo", [
+        { introduced: "0", fixed: "2.0.0" },
+      ]),
+    ];
+
+    expect(computeSafeFix(vulns, "demo", "npm", "1.0.0")).toEqual({
+      safeFix: "2.0.0",
+      unfixedCount: 0,
+    });
+
+    const sameMajorMinimal: OsvVuln[] = [
+      makeVuln("GHSA-a", "demo", [
+        { introduced: "0", fixed: "1.2.0" },
+        { introduced: "1.2.0", last_affected: "1.5.0" },
+        { introduced: "2.0.0", fixed: "2.1.0" },
+      ]),
+      makeVuln("GHSA-b", "demo", [
+        { introduced: "0", fixed: "1.6.0" },
+      ]),
+    ];
+    expect(computeSafeFix(sameMajorMinimal, "demo", "npm", "1.0.0")).toEqual({
+      safeFix: "1.6.0",
+      unfixedCount: 0,
+    });
+  });
+
+  it("sorts unsorted OSV range events before deriving intervals", () => {
+    const unsorted: OsvVuln = {
+      id: "GHSA-unsorted",
+      summary: "Unsorted OSV range events",
+      affected: [
+        {
+          package: { name: "demo", ecosystem: "npm" },
+          ranges: [
+            {
+              type: "SEMVER",
+              events: [{ fixed: "1.2.0" }, { introduced: "0" }],
+            },
+          ],
+        },
+      ],
+    };
+
+    expect(computeSafeFix([unsorted], "demo", "npm", "1.0.0")).toEqual({
+      safeFix: "1.2.0",
+      unfixedCount: 0,
+    });
   });
 });
