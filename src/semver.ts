@@ -14,6 +14,7 @@ export interface AffectedInterval {
   introduced: string | null;
   fixed: string | null;
   lastAffected?: string | null;
+  limit?: string | null;
 }
 
 export interface ExtractedVulnFixes {
@@ -189,6 +190,32 @@ function normalizePkgKey(name: string): string {
   return name.toLowerCase().replace(/[-_.]+/g, "-");
 }
 
+interface NormalizedRangeEvent {
+  kind: "introduced" | "fixed" | "last_affected" | "limit";
+  version: string;
+}
+
+const EVENT_KIND_ORDER: Record<NormalizedRangeEvent["kind"], number> = {
+  fixed: 0,
+  limit: 1,
+  introduced: 2,
+  last_affected: 3,
+};
+
+function compareRangeEvents(
+  a: NormalizedRangeEvent,
+  b: NormalizedRangeEvent,
+): number {
+  const aZero = a.kind === "introduced" && a.version === "0";
+  const bZero = b.kind === "introduced" && b.version === "0";
+  if (aZero && bZero) return 0;
+  if (aZero) return -1;
+  if (bZero) return 1;
+  const cmp = compareVersions(a.version, b.version);
+  if (cmp !== 0) return cmp;
+  return EVENT_KIND_ORDER[a.kind] - EVENT_KIND_ORDER[b.kind];
+}
+
 /**
  * Extract all sorted fixed versions and affected intervals from an OSV vuln
  * matching the requested package and ecosystem (excluding GIT commit ranges).
@@ -215,35 +242,71 @@ export function extractVulnFixInfo(
   for (const item of targetList) {
     for (const range of item.ranges ?? []) {
       if (range.type?.toUpperCase() === "GIT") continue;
-      let currentIntroduced: string | null = null;
+
+      const normalizedEvents: NormalizedRangeEvent[] = [];
       for (const ev of range.events ?? []) {
         if (ev.introduced !== undefined && ev.introduced.trim()) {
+          normalizedEvents.push({ kind: "introduced", version: ev.introduced.trim() });
+        }
+        if (ev.fixed !== undefined && ev.fixed.trim()) {
+          normalizedEvents.push({ kind: "fixed", version: ev.fixed.trim() });
+        }
+        if (ev.last_affected !== undefined && ev.last_affected.trim()) {
+          normalizedEvents.push({
+            kind: "last_affected",
+            version: ev.last_affected.trim(),
+          });
+        }
+        if (ev.limit !== undefined && ev.limit.trim()) {
+          const lim = ev.limit.trim();
+          if (lim !== "*") {
+            normalizedEvents.push({ kind: "limit", version: lim });
+          }
+        }
+      }
+
+      normalizedEvents.sort(compareRangeEvents);
+
+      let currentIntroduced: string | null = null;
+      let implicitOpen = !normalizedEvents.some((ev) => ev.kind === "introduced");
+      for (const ev of normalizedEvents) {
+        if (ev.kind === "introduced") {
+          if (currentIntroduced === null) {
+            currentIntroduced = ev.version;
+          }
+        } else if (ev.kind === "fixed") {
+          fixedSet.add(ev.version);
+          if (currentIntroduced !== null || implicitOpen) {
+            intervals.push({
+              introduced: currentIntroduced,
+              fixed: ev.version,
+              lastAffected: null,
+              limit: null,
+            });
+            currentIntroduced = null;
+            implicitOpen = false;
+          }
+        } else if (ev.kind === "last_affected") {
+          if (currentIntroduced !== null || implicitOpen) {
+            intervals.push({
+              introduced: currentIntroduced,
+              fixed: null,
+              lastAffected: ev.version,
+              limit: null,
+            });
+            currentIntroduced = null;
+            implicitOpen = false;
+          }
+        } else if (ev.kind === "limit") {
           if (currentIntroduced !== null) {
             intervals.push({
               introduced: currentIntroduced,
               fixed: null,
               lastAffected: null,
+              limit: ev.version,
             });
+            currentIntroduced = null;
           }
-          currentIntroduced = ev.introduced.trim();
-        }
-        if (ev.fixed !== undefined && ev.fixed.trim()) {
-          const f = ev.fixed.trim();
-          fixedSet.add(f);
-          intervals.push({
-            introduced: currentIntroduced,
-            fixed: f,
-            lastAffected: null,
-          });
-          currentIntroduced = null;
-        }
-        if (ev.last_affected !== undefined && ev.last_affected.trim()) {
-          intervals.push({
-            introduced: currentIntroduced,
-            fixed: null,
-            lastAffected: ev.last_affected.trim(),
-          });
-          currentIntroduced = null;
         }
       }
       if (currentIntroduced !== null) {
@@ -251,6 +314,7 @@ export function extractVulnFixInfo(
           introduced: currentIntroduced,
           fixed: null,
           lastAffected: null,
+          limit: null,
         });
       }
     }
@@ -302,53 +366,19 @@ function isAtOrAboveIntroduced(
   return compareVersions(version, introduced) >= 0;
 }
 
-function getUnfixedUpperBound(
-  interval: AffectedInterval,
-  vulnIntervals: AffectedInterval[],
-): string | null {
-  if (interval.lastAffected) return null;
-  const intro = interval.introduced;
-  let upper: string | null = null;
-  for (const other of vulnIntervals) {
-    if (other === interval || !other.introduced || other.introduced === "0") {
-      continue;
-    }
-    const isHigher =
-      intro === null || intro === "0"
-        ? true
-        : compareVersions(other.introduced, intro) > 0;
-    if (
-      isHigher &&
-      (upper === null || compareVersions(other.introduced, upper) < 0)
-    ) {
-      upper = other.introduced;
-    }
-  }
-  return upper;
-}
-
-function isVersionInFixedInterval(
+function isVersionInInterval(
   version: string,
   interval: AffectedInterval,
 ): boolean {
-  if (!interval.fixed) return false;
-  if (compareVersions(version, interval.fixed) >= 0) return false;
-  return isAtOrAboveIntroduced(version, interval.introduced);
-}
-
-function isVersionInUnfixedInterval(
-  version: string,
-  interval: AffectedInterval,
-  vulnIntervals: AffectedInterval[],
-): boolean {
-  if (interval.fixed) return false;
   if (!isAtOrAboveIntroduced(version, interval.introduced)) return false;
+  if (interval.fixed) {
+    return compareVersions(version, interval.fixed) < 0;
+  }
+  if (interval.limit) {
+    return compareVersions(version, interval.limit) < 0;
+  }
   if (interval.lastAffected) {
     return compareVersions(version, interval.lastAffected) <= 0;
-  }
-  const upperBound = getUnfixedUpperBound(interval, vulnIntervals);
-  if (upperBound !== null && compareVersions(version, upperBound) >= 0) {
-    return false;
   }
   return true;
 }
@@ -357,23 +387,46 @@ function isVersionAffectedByIntervals(
   version: string,
   vulnIntervals: AffectedInterval[],
 ): boolean {
-  return vulnIntervals.some(
-    (interval) =>
-      isVersionInFixedInterval(version, interval) ||
-      isVersionInUnfixedInterval(version, interval, vulnIntervals),
+  return vulnIntervals.some((interval) =>
+    isVersionInInterval(version, interval),
+  );
+}
+
+interface VulnFixEntry {
+  fixedVersions: string[];
+  intervals: AffectedInterval[];
+}
+
+function isEntryResolvedAt(
+  entry: VulnFixEntry,
+  candidate: string,
+  currentVersion?: string | null,
+): boolean {
+  if (isVersionAffectedByIntervals(candidate, entry.intervals)) {
+    return false;
+  }
+  const hasFixInRange = entry.fixedVersions.some(
+    (fv) =>
+      compareVersions(fv, candidate) <= 0 &&
+      (!currentVersion || compareVersions(fv, currentVersion) >= 0),
+  );
+  if (hasFixInRange) return true;
+  return (
+    entry.intervals.length > 0 &&
+    (!currentVersion ||
+      isVersionAffectedByIntervals(currentVersion, entry.intervals))
   );
 }
 
 /**
  * Compute the Minimum Safe Version across ALL detected vulnerabilities for a
  * package+version:
- * 1. For each vulnerability, pick its required fix (lowest safe fixed >= currentVersion,
- *    preferring the same major branch).
- * 2. Take the maximum across all vulnerabilities that have a fix.
- * 3. Run a bounded fixed-point check against multi-branch fixed and unfixed intervals so that
- *    if bumping to a higher branch enters another vuln's affected range on that branch,
- *    the safe version is bumped to that vuln's next safe fix when one exists.
- * 4. Count vulnerabilities with no known safe fix at the resulting candidate as `unfixedCount`.
+ * 1. Collect all candidate fixed versions >= currentVersion across all non-skipped vulns.
+ * 2. Evaluate each candidate against every vulnerability's strict OSV intervals
+ *    (`fixed`, `limit`, `last_affected`, and unbounded `introduced`).
+ * 3. Choose the candidate that resolves the most vulnerabilities (minimizing `unfixedCount`),
+ *    preferring the same major branch as `currentVersion` among optimal candidates.
+ * 4. If no candidate resolves at least one vulnerability, return `{ safeFix: null, unfixedCount }`.
  */
 export function computeSafeFix(
   rawVulns: OsvVuln[],
@@ -387,17 +440,8 @@ export function computeSafeFix(
   }
 
   const skipIds = options?.skipIds;
-  let candidate: string | null = null;
-  let unfixedCount = 0;
-
-  interface VulnFixEntry {
-    safeFixedVersions: string[];
-    intervals: AffectedInterval[];
-    hadInitialFix: boolean;
-  }
-
   const entries: VulnFixEntry[] = [];
-  const allSafeFixes = new Set<string>();
+  const candidateSet = new Set<string>();
 
   for (const vuln of rawVulns) {
     if (skipIds?.has(vuln.id)) continue;
@@ -406,56 +450,59 @@ export function computeSafeFix(
       packageName,
       ecosystem,
     );
-    const safeFixedVersions = fixedVersions.filter(
-      (fv) => !isVersionAffectedByIntervals(fv, intervals),
-    );
-    for (const fv of safeFixedVersions) allSafeFixes.add(fv);
-
-    const required = pickFixedVersionForVuln(safeFixedVersions, currentVersion);
-    const hadInitialFix = required !== null;
-    entries.push({ safeFixedVersions, intervals, hadInitialFix });
-
-    if (required === null) {
-      unfixedCount += 1;
-    } else if (
-      candidate === null ||
-      compareVersions(required, candidate) > 0
-    ) {
-      candidate = required;
+    entries.push({ fixedVersions, intervals });
+    for (const fv of fixedVersions) {
+      if (!currentVersion || compareVersions(fv, currentVersion) >= 0) {
+        candidateSet.add(fv);
+      }
     }
   }
 
-  // Fixed-point check: ensure candidate is not still vulnerable on a higher branch
-  if (candidate !== null && entries.length > 0) {
-    const maxIterations = allSafeFixes.size + 1;
-    for (let iter = 0; iter < maxIterations; iter++) {
-      let nextCandidate: string = candidate;
-      for (const entry of entries) {
-        if (!isVersionAffectedByIntervals(nextCandidate, entry.intervals)) {
-          continue;
-        }
-        const higherFix = entry.safeFixedVersions.find(
-          (fv) => compareVersions(fv, nextCandidate) > 0,
-        );
-        if (higherFix) {
-          nextCandidate = higherFix;
-        }
-      }
-      if (nextCandidate === candidate) break;
-      candidate = nextCandidate;
-    }
+  if (entries.length === 0) {
+    return { safeFix: null, unfixedCount: 0 };
+  }
 
-    // Any vulnerability that initially had a fix on an earlier branch, but remains
-    // affected at the final candidate with no higher fix available, is still unfixed.
+  const candidates = Array.from(candidateSet).sort(compareVersions);
+  if (candidates.length === 0) {
+    return { safeFix: null, unfixedCount: entries.length };
+  }
+
+  let bestUnfixed = entries.length;
+  const optimalCandidates: string[] = [];
+
+  for (const cand of candidates) {
+    let unfixed = 0;
     for (const entry of entries) {
-      if (
-        entry.hadInitialFix &&
-        isVersionAffectedByIntervals(candidate, entry.intervals)
-      ) {
-        unfixedCount += 1;
+      if (!isEntryResolvedAt(entry, cand, currentVersion)) {
+        unfixed += 1;
+      }
+    }
+    if (unfixed >= entries.length) continue;
+    if (unfixed < bestUnfixed) {
+      bestUnfixed = unfixed;
+      optimalCandidates.length = 0;
+      optimalCandidates.push(cand);
+    } else if (unfixed === bestUnfixed) {
+      optimalCandidates.push(cand);
+    }
+  }
+
+  if (optimalCandidates.length === 0) {
+    return { safeFix: null, unfixedCount: entries.length };
+  }
+
+  if (currentVersion) {
+    const curParsed = parseVersion(currentVersion);
+    if (curParsed.isSemverLike) {
+      const sameMajor = optimalCandidates.find((cand) => {
+        const p = parseVersion(cand);
+        return p.isSemverLike && p.major === curParsed.major;
+      });
+      if (sameMajor) {
+        return { safeFix: sameMajor, unfixedCount: bestUnfixed };
       }
     }
   }
 
-  return { safeFix: candidate, unfixedCount };
+  return { safeFix: optimalCandidates[0], unfixedCount: bestUnfixed };
 }
