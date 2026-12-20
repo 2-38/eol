@@ -216,3 +216,96 @@ describe("Python prerelease spellings", () => {
     expect(compareVersions("1.0.0-alpha.1", "1.0.0-a.1")).not.toBe(0);
   });
 });
+
+describe("computeSafeFix unfixed and last_affected interval verification", () => {
+  it("reports an unfixed vulnerability when bumping to a higher branch enters an open-ended unfixed range", () => {
+    const vulns: OsvVuln[] = [
+      makeVuln("GHSA-unfixed-15x", "next", [
+        { introduced: "14.0.0", fixed: "14.2.35" },
+        { introduced: "15.0.0" },
+      ]),
+      makeVuln("GHSA-needs-15x", "next", [
+        { introduced: "0", fixed: "15.2.0" },
+      ]),
+    ];
+
+    expect(computeSafeFix(vulns, "next", "npm", "14.2.0")).toEqual({
+      safeFix: "15.2.0",
+      unfixedCount: 1,
+    });
+  });
+
+  it("bumps past an unfixed intermediate branch when the same vulnerability is fixed on a newer branch", () => {
+    const vulns: OsvVuln[] = [
+      makeVuln("GHSA-unfixed-15x-fixed-16x", "next", [
+        { introduced: "14.0.0", fixed: "14.2.35" },
+        { introduced: "15.0.0" },
+        { introduced: "16.0.0", fixed: "16.0.2" },
+      ]),
+      makeVuln("GHSA-needs-15x", "next", [
+        { introduced: "0", fixed: "15.2.0" },
+      ]),
+    ];
+
+    expect(computeSafeFix(vulns, "next", "npm", "14.2.0")).toEqual({
+      safeFix: "16.0.2",
+      unfixedCount: 0,
+    });
+  });
+
+  it("respects last_affected bounds on unfixed intervals", () => {
+    const vulnWithLastAffected = makeVuln("GHSA-last-affected", "next", [
+      { introduced: "14.0.0", fixed: "14.2.35" },
+      { introduced: "15.0.0", last_affected: "15.3.0" },
+    ]);
+
+    expect(
+      computeSafeFix(
+        [vulnWithLastAffected, makeVuln("GHSA-bump-inside", "next", [{ introduced: "0", fixed: "15.2.0" }])],
+        "next",
+        "npm",
+        "14.2.0",
+      ),
+    ).toEqual({
+      safeFix: "15.2.0",
+      unfixedCount: 1,
+    });
+
+    expect(
+      computeSafeFix(
+        [vulnWithLastAffected, makeVuln("GHSA-bump-past", "next", [{ introduced: "0", fixed: "15.4.0" }])],
+        "next",
+        "npm",
+        "14.2.0",
+      ),
+    ).toEqual({
+      safeFix: "15.4.0",
+      unfixedCount: 0,
+    });
+  });
+
+  it("does not recommend a fixed version that is immediately re-affected by an unfixed regression", () => {
+    const regressed: OsvVuln[] = [
+      makeVuln("GHSA-regressed", "demo", [
+        { introduced: "14.0.0", fixed: "14.2.5" },
+        { introduced: "14.2.5" },
+      ]),
+    ];
+    expect(computeSafeFix(regressed, "demo", "npm", "14.2.0")).toEqual({
+      safeFix: null,
+      unfixedCount: 1,
+    });
+
+    const regressedWithNewerBranchFix: OsvVuln[] = [
+      makeVuln("GHSA-regressed-then-fixed", "demo", [
+        { introduced: "14.0.0", fixed: "14.2.5" },
+        { introduced: "14.2.5" },
+        { introduced: "15.0.0", fixed: "15.0.1" },
+      ]),
+    ];
+    expect(computeSafeFix(regressedWithNewerBranchFix, "demo", "npm", "14.2.0")).toEqual({
+      safeFix: "15.0.1",
+      unfixedCount: 0,
+    });
+  });
+});

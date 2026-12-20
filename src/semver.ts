@@ -13,6 +13,7 @@ export interface ParsedVersion {
 export interface AffectedInterval {
   introduced: string | null;
   fixed: string | null;
+  lastAffected?: string | null;
 }
 
 export interface ExtractedVulnFixes {
@@ -218,23 +219,39 @@ export function extractVulnFixInfo(
       for (const ev of range.events ?? []) {
         if (ev.introduced !== undefined && ev.introduced.trim()) {
           if (currentIntroduced !== null) {
-            intervals.push({ introduced: currentIntroduced, fixed: null });
+            intervals.push({
+              introduced: currentIntroduced,
+              fixed: null,
+              lastAffected: null,
+            });
           }
           currentIntroduced = ev.introduced.trim();
         }
         if (ev.fixed !== undefined && ev.fixed.trim()) {
           const f = ev.fixed.trim();
           fixedSet.add(f);
-          intervals.push({ introduced: currentIntroduced, fixed: f });
+          intervals.push({
+            introduced: currentIntroduced,
+            fixed: f,
+            lastAffected: null,
+          });
           currentIntroduced = null;
         }
         if (ev.last_affected !== undefined && ev.last_affected.trim()) {
-          intervals.push({ introduced: currentIntroduced, fixed: null });
+          intervals.push({
+            introduced: currentIntroduced,
+            fixed: null,
+            lastAffected: ev.last_affected.trim(),
+          });
           currentIntroduced = null;
         }
       }
       if (currentIntroduced !== null) {
-        intervals.push({ introduced: currentIntroduced, fixed: null });
+        intervals.push({
+          introduced: currentIntroduced,
+          fixed: null,
+          lastAffected: null,
+        });
       }
     }
   }
@@ -277,26 +294,86 @@ export function pickFixedVersionForVuln(
   return candidates[0];
 }
 
-function isVersionInInterval(
+function isAtOrAboveIntroduced(
+  version: string,
+  introduced: string | null,
+): boolean {
+  if (introduced === null || introduced === "0") return true;
+  return compareVersions(version, introduced) >= 0;
+}
+
+function getUnfixedUpperBound(
+  interval: AffectedInterval,
+  vulnIntervals: AffectedInterval[],
+): string | null {
+  if (interval.lastAffected) return null;
+  const intro = interval.introduced;
+  let upper: string | null = null;
+  for (const other of vulnIntervals) {
+    if (other === interval || !other.introduced || other.introduced === "0") {
+      continue;
+    }
+    const isHigher =
+      intro === null || intro === "0"
+        ? true
+        : compareVersions(other.introduced, intro) > 0;
+    if (
+      isHigher &&
+      (upper === null || compareVersions(other.introduced, upper) < 0)
+    ) {
+      upper = other.introduced;
+    }
+  }
+  return upper;
+}
+
+function isVersionInFixedInterval(
   version: string,
   interval: AffectedInterval,
 ): boolean {
   if (!interval.fixed) return false;
   if (compareVersions(version, interval.fixed) >= 0) return false;
-  if (interval.introduced === null || interval.introduced === "0") return true;
-  return compareVersions(version, interval.introduced) >= 0;
+  return isAtOrAboveIntroduced(version, interval.introduced);
+}
+
+function isVersionInUnfixedInterval(
+  version: string,
+  interval: AffectedInterval,
+  vulnIntervals: AffectedInterval[],
+): boolean {
+  if (interval.fixed) return false;
+  if (!isAtOrAboveIntroduced(version, interval.introduced)) return false;
+  if (interval.lastAffected) {
+    return compareVersions(version, interval.lastAffected) <= 0;
+  }
+  const upperBound = getUnfixedUpperBound(interval, vulnIntervals);
+  if (upperBound !== null && compareVersions(version, upperBound) >= 0) {
+    return false;
+  }
+  return true;
+}
+
+function isVersionAffectedByIntervals(
+  version: string,
+  vulnIntervals: AffectedInterval[],
+): boolean {
+  return vulnIntervals.some(
+    (interval) =>
+      isVersionInFixedInterval(version, interval) ||
+      isVersionInUnfixedInterval(version, interval, vulnIntervals),
+  );
 }
 
 /**
  * Compute the Minimum Safe Version across ALL detected vulnerabilities for a
  * package+version:
- * 1. For each vulnerability, pick its required fix (lowest fixed >= currentVersion,
+ * 1. For each vulnerability, pick its required fix (lowest safe fixed >= currentVersion,
  *    preferring the same major branch).
  * 2. Take the maximum across all vulnerabilities that have a fix.
- * 3. Run a bounded fixed-point check against multi-branch intervals so that if
- *    bumping to a higher branch enters another vuln's affected range on that branch,
- *    the safe version is bumped to that branch's fix as well.
- * 4. Count vulnerabilities with no known fix >= currentVersion as `unfixedCount`.
+ * 3. Run a bounded fixed-point check against multi-branch fixed and unfixed intervals so that
+ *    if bumping to a higher branch enters another vuln's affected range on that branch,
+ *    the safe version is bumped to that vuln's next safe fix when one exists.
+ * 4. Count vulnerabilities with no known safe fix at the resulting candidate as `unfixedCount`.
  */
 export function computeSafeFix(
   rawVulns: OsvVuln[],
@@ -312,7 +389,15 @@ export function computeSafeFix(
   const skipIds = options?.skipIds;
   let candidate: string | null = null;
   let unfixedCount = 0;
-  const allIntervals: AffectedInterval[] = [];
+
+  interface VulnFixEntry {
+    safeFixedVersions: string[];
+    intervals: AffectedInterval[];
+    hadInitialFix: boolean;
+  }
+
+  const entries: VulnFixEntry[] = [];
+  const allSafeFixes = new Set<string>();
 
   for (const vuln of rawVulns) {
     if (skipIds?.has(vuln.id)) continue;
@@ -321,9 +406,15 @@ export function computeSafeFix(
       packageName,
       ecosystem,
     );
-    allIntervals.push(...intervals);
+    const safeFixedVersions = fixedVersions.filter(
+      (fv) => !isVersionAffectedByIntervals(fv, intervals),
+    );
+    for (const fv of safeFixedVersions) allSafeFixes.add(fv);
 
-    const required = pickFixedVersionForVuln(fixedVersions, currentVersion);
+    const required = pickFixedVersionForVuln(safeFixedVersions, currentVersion);
+    const hadInitialFix = required !== null;
+    entries.push({ safeFixedVersions, intervals, hadInitialFix });
+
     if (required === null) {
       unfixedCount += 1;
     } else if (
@@ -335,21 +426,34 @@ export function computeSafeFix(
   }
 
   // Fixed-point check: ensure candidate is not still vulnerable on a higher branch
-  if (candidate !== null && allIntervals.length > 0) {
-    const maxIterations = allIntervals.length + 1;
+  if (candidate !== null && entries.length > 0) {
+    const maxIterations = allSafeFixes.size + 1;
     for (let iter = 0; iter < maxIterations; iter++) {
       let nextCandidate: string = candidate;
-      for (const interval of allIntervals) {
-        if (
-          interval.fixed &&
-          isVersionInInterval(nextCandidate, interval) &&
-          compareVersions(interval.fixed, nextCandidate) > 0
-        ) {
-          nextCandidate = interval.fixed;
+      for (const entry of entries) {
+        if (!isVersionAffectedByIntervals(nextCandidate, entry.intervals)) {
+          continue;
+        }
+        const higherFix = entry.safeFixedVersions.find(
+          (fv) => compareVersions(fv, nextCandidate) > 0,
+        );
+        if (higherFix) {
+          nextCandidate = higherFix;
         }
       }
       if (nextCandidate === candidate) break;
       candidate = nextCandidate;
+    }
+
+    // Any vulnerability that initially had a fix on an earlier branch, but remains
+    // affected at the final candidate with no higher fix available, is still unfixed.
+    for (const entry of entries) {
+      if (
+        entry.hadInitialFix &&
+        isVersionAffectedByIntervals(candidate, entry.intervals)
+      ) {
+        unfixedCount += 1;
+      }
     }
   }
 
