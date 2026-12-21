@@ -132,8 +132,13 @@ export function normalizeVersion(raw: string): NormalizedVersion {
   }
 
   if (clauses.length > 0) {
-    // Prefer exact pins (without wildcards), then lower-bound/compatible clauses,
-    // then wildcard equality clauses, then upper-bound (<, <=), and finally exclusion (!=).
+    // Prefer exact pins (without wildcards), then lower-bound/compatible clauses that fall
+    // within any wildcard equality series (e.g. "==3.12.*, >=3.12.1" -> "3.12.1" while
+    // "==3.12.*, >=3.11.0" -> "3.12"), then the most specific wildcard equality clause,
+    // then remaining lower-bound/compatible, upper-bound (<, <=), and exclusion (!=) clauses.
+    const stripVersionPrefix = (v: string) => (/^[vV]\d/.test(v) ? v.slice(1) : v);
+    const stripWildcardSuffix = (v: string) =>
+      stripVersionPrefix(v).replace(/^(?:[xX*]+)$|(?:\.[xX*])+$/, "");
     const isWildcardVersion = (v: string) => /^[xX*]+$|(?:\.[xX*])+$/.test(v);
     const isEqualityOp = (op: string) =>
       op === "" || op === "===" || op === "==" || op === "=";
@@ -143,10 +148,35 @@ export function normalizeVersion(raw: string): NormalizedVersion {
       !isEqualityOp(c.op) && c.op !== "!=" && c.op !== "<" && c.op !== "<=";
     const isWildcardEquality = (c: { op: string; version: string }) =>
       isEqualityOp(c.op) && isWildcardVersion(c.version);
+
+    const wildcardClauses = clauses.filter(isWildcardEquality);
+    const wildcardPrefixes = wildcardClauses
+      .map((c) => stripWildcardSuffix(c.version))
+      .filter((p) => p.length > 0);
+    const matchesWildcardSeries = (c: { op: string; version: string }) => {
+      if (wildcardPrefixes.length === 0) return true;
+      const base = stripWildcardSuffix(c.version);
+      return wildcardPrefixes.every(
+        (prefix) => base === prefix || base.startsWith(`${prefix}.`),
+      );
+    };
+    const bestWildcardClause = wildcardClauses.reduce<
+      { op: string; version: string } | undefined
+    >(
+      (best, cur) =>
+        !best ||
+        stripWildcardSuffix(cur.version).length >
+          stripWildcardSuffix(best.version).length
+          ? cur
+          : best,
+      undefined,
+    );
+
     const picked =
       clauses.find(isExactPin) ??
+      clauses.find((c) => isLowerOrCompatible(c) && matchesWildcardSeries(c)) ??
+      bestWildcardClause ??
       clauses.find(isLowerOrCompatible) ??
-      clauses.find(isWildcardEquality) ??
       clauses.find((c) => c.op !== "!=") ??
       clauses[0];
     s = picked.version;
