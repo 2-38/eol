@@ -95,30 +95,93 @@ export function normalizeVersion(raw: string): NormalizedVersion {
     }
   }
 
-  // Handle space-separated comparator ranges like ">=18.0.0 <20.0.0" or ">= 14.2.0"
-  const rangeMatch = s.match(/^(~=|[~^]|>=|<=|==|>|<|=)\s*([^\s,]+)/);
-  if (rangeMatch) {
-    s = rangeMatch[2];
-    rangeNormalized = true;
-  } else if (/\s+/.test(s)) {
-    const first = s.split(/\s+/)[0];
-    if (first && first !== s) {
-      s = first;
+  // Handle hyphen ranges like "18.0.0 - 20.0.0" by taking the inclusive lower bound
+  if (/\s+-\s+/.test(s)) {
+    const hyphenParts = s
+      .split(/\s+-\s+/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (hyphenParts.length > 0) {
+      s = hyphenParts[0];
       rangeNormalized = true;
     }
   }
 
-  // Strip comma-separated Python-style ranges like ">=3.11,<3.13"
+  // Parse comma- or space-separated comparator clauses (e.g. "!= 1.0.0, >= 1.2.0",
+  // "< 2.0.0, >= 1.2.0", ">=18.0.0 <20.0.0", "=== 1.2.3", "~= 3.11.2")
   if (s.includes(",")) {
-    s = s.split(",")[0].trim();
     rangeNormalized = true;
   }
 
-  // Strip leading comparator again if any remained
-  const afterOp = s.replace(/^(?:>=|<=|==|~=|!=|[~^><=])\s*/, "");
-  if (afterOp !== s) {
-    s = afterOp;
+  const clauseRe = /(===|>=|<=|==|~=|!=|[~^><=])\s*([^\s,]+)|([^\s,]+)/g;
+  const clauses: Array<{ op: string; version: string }> = [];
+  for (const match of s.matchAll(clauseRe)) {
+    const rawOp = match[1] ?? "";
+    const rawToken = match[2] ?? match[3] ?? "";
+    const cleanedToken = rawToken.replace(/^(?:===|>=|<=|==|~=|!=|[~^><=])+/, "");
+    if (rawOp || cleanedToken !== rawToken) {
+      rangeNormalized = true;
+    }
+    if (cleanedToken) {
+      clauses.push({ op: rawOp, version: cleanedToken });
+    }
+  }
+
+  if (clauses.length > 1) {
     rangeNormalized = true;
+  }
+
+  if (clauses.length > 0) {
+    // Prefer exact pins (without wildcards), then lower-bound/compatible clauses that fall
+    // within any wildcard equality series (e.g. "==3.12.*, >=3.12.1" -> "3.12.1" while
+    // "==3.12.*, >=3.11.0" -> "3.12"), then the most specific wildcard equality clause,
+    // then remaining lower-bound/compatible, upper-bound (<, <=), and exclusion (!=) clauses.
+    const stripVersionPrefix = (v: string) => (/^[vV]\d/.test(v) ? v.slice(1) : v);
+    const stripWildcardSuffix = (v: string) =>
+      stripVersionPrefix(v).replace(/^(?:[xX*]+)$|(?:\.[xX*])+$/, "");
+    const isWildcardVersion = (v: string) => /^[xX*]+$|(?:\.[xX*])+$/.test(v);
+    const isEqualityOp = (op: string) =>
+      op === "" || op === "===" || op === "==" || op === "=";
+    const isExactPin = (c: { op: string; version: string }) =>
+      isEqualityOp(c.op) && !isWildcardVersion(c.version);
+    const isLowerOrCompatible = (c: { op: string; version: string }) =>
+      !isEqualityOp(c.op) && c.op !== "!=" && c.op !== "<" && c.op !== "<=";
+    const isWildcardEquality = (c: { op: string; version: string }) =>
+      isEqualityOp(c.op) && isWildcardVersion(c.version);
+
+    const wildcardClauses = clauses.filter(isWildcardEquality);
+    const wildcardPrefixes = wildcardClauses
+      .map((c) => stripWildcardSuffix(c.version))
+      .filter((p) => p.length > 0);
+    const matchesWildcardSeries = (c: { op: string; version: string }) => {
+      if (wildcardPrefixes.length === 0) return true;
+      const base = stripWildcardSuffix(c.version);
+      return wildcardPrefixes.every(
+        (prefix) => base === prefix || base.startsWith(`${prefix}.`),
+      );
+    };
+    const bestWildcardClause = wildcardClauses.reduce<
+      { op: string; version: string } | undefined
+    >(
+      (best, cur) =>
+        !best ||
+        stripWildcardSuffix(cur.version).length >
+          stripWildcardSuffix(best.version).length
+          ? cur
+          : best,
+      undefined,
+    );
+
+    const picked =
+      clauses.find(isExactPin) ??
+      clauses.find((c) => isLowerOrCompatible(c) && matchesWildcardSeries(c)) ??
+      bestWildcardClause ??
+      clauses.find(isLowerOrCompatible) ??
+      clauses.find((c) => c.op !== "!=") ??
+      clauses[0];
+    s = picked.version;
+  } else {
+    s = "";
   }
 
   // Strip leading v/V prefix if followed by a digit (e.g. v20.18.1 -> 20.18.1)
