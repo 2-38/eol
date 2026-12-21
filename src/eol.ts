@@ -132,9 +132,21 @@ export function normalizeVersion(raw: string): NormalizedVersion {
   }
 
   if (clauses.length > 0) {
-    // Prefer exact pins or inclusive/lower-bound clauses over upper-bound (<, <=) and exclusion (!=) clauses
+    // Prefer exact pins (without wildcards), then lower-bound/compatible clauses,
+    // then wildcard equality clauses, then upper-bound (<, <=), and finally exclusion (!=).
+    const isWildcardVersion = (v: string) => /^[xX*]+$|(?:\.[xX*])+$/.test(v);
+    const isEqualityOp = (op: string) =>
+      op === "" || op === "===" || op === "==" || op === "=";
+    const isExactPin = (c: { op: string; version: string }) =>
+      isEqualityOp(c.op) && !isWildcardVersion(c.version);
+    const isLowerOrCompatible = (c: { op: string; version: string }) =>
+      !isEqualityOp(c.op) && c.op !== "!=" && c.op !== "<" && c.op !== "<=";
+    const isWildcardEquality = (c: { op: string; version: string }) =>
+      isEqualityOp(c.op) && isWildcardVersion(c.version);
     const picked =
-      clauses.find((c) => c.op !== "!=" && c.op !== "<" && c.op !== "<=") ??
+      clauses.find(isExactPin) ??
+      clauses.find(isLowerOrCompatible) ??
+      clauses.find(isWildcardEquality) ??
       clauses.find((c) => c.op !== "!=") ??
       clauses[0];
     s = picked.version;

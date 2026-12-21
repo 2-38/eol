@@ -310,5 +310,13 @@ describe("eol normalization and matching", () => {
       normalized: "1.0.0",
       rangeNormalized: true,
     });
+    expect(normalizeVersion("<=3.12.9, >=3.11.0, ==3.12.9")).toEqual({
+      normalized: "3.12.9",
+      rangeNormalized: true,
+    });
+    expect(normalizeVersion("==3.12.*, >=3.12.1")).toEqual({
+      normalized: "3.12.1",
+      rangeNormalized: true,
+    });
   });
 });
