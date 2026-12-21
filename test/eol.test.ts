@@ -272,4 +272,43 @@ describe("eol normalization and matching", () => {
     expect(search.matched).toBe(1);
     expect(search.products[0].name).toBe("almalinux");
   });
+
+  it("handles PEP 440 exclusions (!=), arbitrary equality (===), and upper-bound-first compound ranges", () => {
+    expect(normalizeVersion("!= 1.0.0, >= 1.2.0")).toEqual({
+      normalized: "1.2.0",
+      rangeNormalized: true,
+    });
+    expect(normalizeVersion("!=1.0.0,>=1.2.0")).toEqual({
+      normalized: "1.2.0",
+      rangeNormalized: true,
+    });
+    expect(normalizeVersion("!= 3.11.1, ~= 3.11.2, < 3.12")).toEqual({
+      normalized: "3.11.2",
+      rangeNormalized: true,
+    });
+    expect(normalizeVersion("< 2.0.0, >= 1.2.0")).toEqual({
+      normalized: "1.2.0",
+      rangeNormalized: true,
+    });
+    expect(normalizeVersion("<20.0.0 >=18.0.0")).toEqual({
+      normalized: "18.0.0",
+      rangeNormalized: true,
+    });
+    expect(normalizeVersion("=== 1.2.3")).toEqual({
+      normalized: "1.2.3",
+      rangeNormalized: true,
+    });
+    expect(normalizeVersion("===1.2.3")).toEqual({
+      normalized: "1.2.3",
+      rangeNormalized: true,
+    });
+    expect(normalizeVersion("18.0.0 - 20.0.0")).toEqual({
+      normalized: "18.0.0",
+      rangeNormalized: true,
+    });
+    expect(normalizeVersion("!= 1.0.0")).toEqual({
+      normalized: "1.0.0",
+      rangeNormalized: true,
+    });
+  });
 });
