@@ -271,4 +271,36 @@ describe("osv normalization, severity, and batching", () => {
     expect("error" in batch[0] ? null : batch[0].counts.CRITICAL).toBe(1);
     expect("error" in batch[5] ? null : batch[5].counts.MODERATE).toBe(1);
   });
+
+  it("handles invalid or non-object JSON from OSV /query and /querybatch gracefully", async () => {
+    const htmlFetch: FetchLike = async () =>
+      new Response("<html>502 Bad Gateway</html>", { status: 200 });
+    const nullFetch: FetchLike = async () =>
+      new Response("null", { status: 200, headers: { "Content-Type": "application/json" } });
+
+    await expect(
+      checkVulns({ ecosystem: "npm", packageName: "hono", version: "4.6.0", fetcher: htmlFetch }),
+    ).rejects.toThrow(/invalid json/i);
+    await expect(
+      checkVulns({ ecosystem: "npm", packageName: "hono", version: "4.6.0", fetcher: nullFetch }),
+    ).rejects.toThrow(/invalid json/i);
+
+    const sixItems = Array.from({ length: 6 }, (_, i) => ({
+      ecosystem: "npm",
+      packageName: `pkg-${i}`,
+      version: "1.0.0",
+    }));
+
+    const batchHtml = await checkVulnsBatch(sixItems, { fetcher: htmlFetch });
+    expect(batchHtml).toHaveLength(6);
+    for (const entry of batchHtml) {
+      expect("error" in entry && /invalid json/i.test(entry.error)).toBe(true);
+    }
+
+    const batchNull = await checkVulnsBatch(sixItems, { fetcher: nullFetch });
+    expect(batchNull).toHaveLength(6);
+    for (const entry of batchNull) {
+      expect("error" in entry && /invalid json/i.test(entry.error)).toBe(true);
+    }
+  });
 });

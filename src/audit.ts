@@ -11,6 +11,61 @@ import type {
 
 export const MAX_AUDIT_ITEMS = 20;
 
+interface ValidatedAuditItem {
+  product?: string;
+  packageName?: string;
+  ecosystem?: string;
+  version?: string;
+  error?: string;
+  partialVulnError?: string;
+}
+
+function readOptionalAuditString(
+  obj: Record<string, unknown>,
+  field: string,
+): { value?: string; error?: string } {
+  const raw = obj[field];
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "string") {
+    return { error: `Invalid "${field}": expected a string` };
+  }
+  const trimmed = raw.trim();
+  return trimmed ? { value: trimmed } : {};
+}
+
+function validateAuditItem(raw: unknown): ValidatedAuditItem {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { error: "Item must be an object with product and/or package + ecosystem" };
+  }
+  const obj = raw as Record<string, unknown>;
+  const productRes = readOptionalAuditString(obj, "product");
+  if (productRes.error) return { error: productRes.error };
+
+  const packageRes = readOptionalAuditString(obj, "package");
+  if (packageRes.error) return { error: packageRes.error };
+
+  const ecosystemRes = readOptionalAuditString(obj, "ecosystem");
+  if (ecosystemRes.error) return { error: ecosystemRes.error };
+
+  const versionRes = readOptionalAuditString(obj, "version");
+  if (versionRes.error) return { error: versionRes.error };
+
+  const hasPackage = Boolean(packageRes.value);
+  const hasEcosystem = Boolean(ecosystemRes.value);
+  const partialVulnError =
+    hasPackage !== hasEcosystem
+      ? "Both package and ecosystem are required for vulnerability checks"
+      : undefined;
+
+  return {
+    product: productRes.value,
+    packageName: hasPackage && hasEcosystem ? packageRes.value : undefined,
+    ecosystem: hasPackage && hasEcosystem ? ecosystemRes.value : undefined,
+    version: versionRes.value,
+    partialVulnError,
+  };
+}
+
 export async function runAudit(
   rawItems: AuditItemInput[],
   options?: { now?: Date; fetcher?: FetchLike; perItemVulnLimit?: number },
@@ -25,6 +80,7 @@ export async function runAudit(
   const now = options?.now ?? new Date();
   const fetcher = options?.fetcher;
   const perItemVulnLimit = options?.perItemVulnLimit ?? 5;
+  const validatedItems = rawItems.map((item) => validateAuditItem(item));
 
   // Deduplicate EOL product fetches by lowercase trimmed product name
   const eolCache = new Map<string, Promise<EolCheckResult>>();
@@ -53,22 +109,22 @@ export async function runAudit(
     version?: string;
   }> = [];
 
-  for (let i = 0; i < rawItems.length; i++) {
-    const item = rawItems[i];
-    if (item?.package?.trim() && item?.ecosystem?.trim()) {
+  for (let i = 0; i < validatedItems.length; i++) {
+    const item = validatedItems[i];
+    if (!item.error && item.packageName && item.ecosystem) {
       vulnIndices.push(i);
       vulnQueries.push({
-        ecosystem: item.ecosystem.trim(),
-        packageName: item.package.trim(),
-        version: item.version?.trim() || undefined,
+        ecosystem: item.ecosystem,
+        packageName: item.packageName,
+        version: item.version,
       });
     }
   }
 
   // Execute EOL checks & OSV batch in parallel
-  const eolPromises = rawItems.map(async (item): Promise<AuditItemResult["eol"]> => {
-    const product = item?.product?.trim();
-    if (!product) return undefined;
+  const eolPromises = validatedItems.map(async (item): Promise<AuditItemResult["eol"]> => {
+    if (item.error || !item.product) return undefined;
+    const product = item.product;
     try {
       const res = await getProductEol(product, item.version);
       if (res.requestedVersion && !res.matchedCycle) {
@@ -174,13 +230,21 @@ export async function runAudit(
   const totalCounts = emptySeverityCounts();
 
   const items: AuditItemResult[] = rawItems.map((input, idx) => {
+    const validated = validatedItems[idx];
+    if (validated.error) {
+      return {
+        input,
+        error: validated.error,
+      };
+    }
+
     const eol = eolResults[idx];
     const vulns = vulnByIndex.get(idx);
 
     if (!eol && !vulns) {
       return {
         input,
-        error: "Specify product and/or package + ecosystem",
+        error: validated.partialVulnError ?? "Specify product and/or package + ecosystem",
       };
     }
 
@@ -207,6 +271,7 @@ export async function runAudit(
     const res: AuditItemResult = { input };
     if (eol) res.eol = eol;
     if (vulns) res.vulns = vulns;
+    if (validated.partialVulnError) res.error = validated.partialVulnError;
     return res;
   });
 

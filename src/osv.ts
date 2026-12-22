@@ -335,7 +335,9 @@ export async function fetchVulnById(
       fetcher,
     },
   );
-  if (!res.ok || !res.data) return null;
+  if (!res.ok || !res.data || typeof res.data !== "object" || Array.isArray(res.data)) {
+    return null;
+  }
   return res.data;
 }
 
@@ -385,8 +387,17 @@ export async function checkVulns(options: {
     );
   }
 
-  const data = (await res.json()) as OsvQueryResponse;
-  const rawVulns = data.vulns ?? [];
+  let parsed: unknown;
+  try {
+    parsed = await res.json();
+  } catch {
+    throw new Error("OSV.dev query returned invalid JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("OSV.dev query returned invalid JSON payload");
+  }
+  const data = parsed as OsvQueryResponse;
+  const rawVulns = Array.isArray(data.vulns) ? data.vulns : [];
   const summarized = summarizeVulns(rawVulns, pkg, ecosystem, version, limit);
 
   return {
@@ -511,8 +522,17 @@ export async function checkVulnsBatch(
     return items.map(() => ({ error: msg }));
   }
 
-  const batchData = (await batchRes.json()) as OsvBatchResponse;
-  const entries = batchData.results ?? [];
+  let parsedBatch: unknown;
+  try {
+    parsedBatch = await batchRes.json();
+  } catch {
+    return items.map(() => ({ error: "OSV.dev querybatch returned invalid JSON" }));
+  }
+  if (!parsedBatch || typeof parsedBatch !== "object" || Array.isArray(parsedBatch)) {
+    return items.map(() => ({ error: "OSV.dev querybatch returned invalid JSON payload" }));
+  }
+  const batchData = parsedBatch as OsvBatchResponse;
+  const entries = Array.isArray(batchData.results) ? batchData.results : [];
 
   // Deduplicate top vuln IDs (sorted by modified desc) up to a safe subrequest budget (35 IDs)
   const MAX_HYDRATE_IDS = 35;
@@ -520,7 +540,11 @@ export async function checkVulnsBatch(
   const seen = new Set<string>();
 
   const perItemRefs = entries.map((entry) => {
-    const refs = [...(entry.vulns ?? [])].sort((a, b) =>
+    const rawRefs =
+      entry && typeof entry === "object" && Array.isArray(entry.vulns)
+        ? entry.vulns
+        : [];
+    const refs = [...rawRefs].sort((a, b) =>
       (b.modified ?? "").localeCompare(a.modified ?? ""),
     );
     return refs;
