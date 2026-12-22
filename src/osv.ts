@@ -8,8 +8,6 @@ import {
 import type {
   FetchLike,
   NormalizedVuln,
-  OsvBatchResponse,
-  OsvQueryResponse,
   OsvVuln,
   SeverityCounts,
   SeverityLevel,
@@ -323,11 +321,37 @@ export function summarizeVulns(
   };
 }
 
+interface OsvBatchVulnRef {
+  id: string;
+  modified?: string;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function isValidOsvVuln(value: unknown): value is OsvVuln {
+  return (
+    isPlainObject(value) &&
+    typeof value.id === "string" &&
+    value.id.trim().length > 0
+  );
+}
+
+function isValidOsvBatchRef(value: unknown): value is OsvBatchVulnRef {
+  return (
+    isPlainObject(value) &&
+    typeof value.id === "string" &&
+    value.id.trim().length > 0 &&
+    (value.modified === undefined || typeof value.modified === "string")
+  );
+}
+
 export async function fetchVulnById(
   id: string,
   fetcher?: FetchLike,
 ): Promise<OsvVuln | null> {
-  const res = await fetchCachedJson<OsvVuln>(
+  const res = await fetchCachedJson<unknown>(
     `${OSV_API_BASE}/vulns/${encodeURIComponent(id)}`,
     {
       ttlSeconds: OSV_VULN_CACHE_TTL_SECONDS,
@@ -335,7 +359,7 @@ export async function fetchVulnById(
       fetcher,
     },
   );
-  if (!res.ok || !res.data || typeof res.data !== "object" || Array.isArray(res.data)) {
+  if (!res.ok || !isValidOsvVuln(res.data)) {
     return null;
   }
   return res.data;
@@ -393,11 +417,20 @@ export async function checkVulns(options: {
   } catch {
     throw new Error("OSV.dev query returned invalid JSON");
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  if (!isPlainObject(parsed)) {
     throw new Error("OSV.dev query returned invalid JSON payload");
   }
-  const data = parsed as OsvQueryResponse;
-  const rawVulns = Array.isArray(data.vulns) ? data.vulns : [];
+  const rawVulnsField = parsed.vulns;
+  if (rawVulnsField !== undefined && !Array.isArray(rawVulnsField)) {
+    throw new Error("OSV.dev query returned invalid vulns payload");
+  }
+  const rawVulns: OsvVuln[] = [];
+  for (const entry of rawVulnsField ?? []) {
+    if (!isValidOsvVuln(entry)) {
+      throw new Error("OSV.dev query returned malformed vulnerability entry");
+    }
+    rawVulns.push(entry);
+  }
   const summarized = summarizeVulns(rawVulns, pkg, ecosystem, version, limit);
 
   return {
@@ -528,33 +561,56 @@ export async function checkVulnsBatch(
   } catch {
     return items.map(() => ({ error: "OSV.dev querybatch returned invalid JSON" }));
   }
-  if (!parsedBatch || typeof parsedBatch !== "object" || Array.isArray(parsedBatch)) {
+  if (!isPlainObject(parsedBatch)) {
     return items.map(() => ({ error: "OSV.dev querybatch returned invalid JSON payload" }));
   }
-  const batchData = parsedBatch as OsvBatchResponse;
-  const entries = Array.isArray(batchData.results) ? batchData.results : [];
+  const rawResults = parsedBatch.results;
+  if (!Array.isArray(rawResults)) {
+    return items.map(() => ({ error: "OSV.dev querybatch returned invalid results payload" }));
+  }
+
+  // Validate each batch result entry independently so malformed or missing entries
+  // report per-item errors instead of masquerading as clean 0-vulnerability results.
+  const perItemParsed: Array<{ refs: OsvBatchVulnRef[] } | { error: string }> =
+    normalizedInputs.map((_, idx) => {
+      if (idx >= rawResults.length) {
+        return { error: "OSV.dev querybatch omitted result entry" };
+      }
+      const entry: unknown = rawResults[idx];
+      if (!isPlainObject(entry)) {
+        return { error: "OSV.dev querybatch returned malformed result entry" };
+      }
+      const rawRefsField = entry.vulns;
+      if (rawRefsField === undefined) {
+        return { refs: [] };
+      }
+      if (!Array.isArray(rawRefsField)) {
+        return { error: "OSV.dev querybatch returned malformed vulns list" };
+      }
+      const validRefs: OsvBatchVulnRef[] = [];
+      for (const ref of rawRefsField) {
+        if (!isValidOsvBatchRef(ref)) {
+          return { error: "OSV.dev querybatch returned malformed vulnerability reference" };
+        }
+        validRefs.push(ref);
+      }
+      validRefs.sort((a, b) =>
+        (b.modified ?? "").localeCompare(a.modified ?? ""),
+      );
+      return { refs: validRefs };
+    });
 
   // Deduplicate top vuln IDs (sorted by modified desc) up to a safe subrequest budget (35 IDs)
   const MAX_HYDRATE_IDS = 35;
   const uniqueIds: string[] = [];
   const seen = new Set<string>();
 
-  const perItemRefs = entries.map((entry) => {
-    const rawRefs =
-      entry && typeof entry === "object" && Array.isArray(entry.vulns)
-        ? entry.vulns
-        : [];
-    const refs = [...rawRefs].sort((a, b) =>
-      (b.modified ?? "").localeCompare(a.modified ?? ""),
-    );
-    return refs;
-  });
-
-  // Round-robin pick IDs across items so every affected package gets hydrated fairly
+  // Round-robin pick IDs across valid items so every affected package gets hydrated fairly
   for (let depth = 0; depth < Math.max(perItemLimit, 8); depth++) {
-    for (const refs of perItemRefs) {
+    for (const parsedItem of perItemParsed) {
+      if ("error" in parsedItem) continue;
       if (uniqueIds.length >= MAX_HYDRATE_IDS) break;
-      const ref = refs[depth];
+      const ref = parsedItem.refs[depth];
       if (ref && !seen.has(ref.id)) {
         seen.add(ref.id);
         uniqueIds.push(ref.id);
@@ -573,7 +629,11 @@ export async function checkVulnsBatch(
   }
 
   return normalizedInputs.map((input, idx) => {
-    const refs = perItemRefs[idx] ?? [];
+    const parsedItem = perItemParsed[idx];
+    if ("error" in parsedItem) {
+      return { error: parsedItem.error };
+    }
+    const refs = parsedItem.refs;
     const hydrated: OsvVuln[] = [];
     const unhydratedIds = new Set<string>();
     for (const ref of refs) {
@@ -585,7 +645,9 @@ export async function checkVulnsBatch(
         hydrated.push({
           id: ref.id,
           modified: ref.modified,
-          summary: "Details omitted due to batch size limit",
+          summary: seen.has(ref.id)
+            ? "Details unavailable from OSV.dev"
+            : "Details omitted due to batch size limit",
         });
       }
     }
