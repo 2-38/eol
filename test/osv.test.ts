@@ -271,4 +271,123 @@ describe("osv normalization, severity, and batching", () => {
     expect("error" in batch[0] ? null : batch[0].counts.CRITICAL).toBe(1);
     expect("error" in batch[5] ? null : batch[5].counts.MODERATE).toBe(1);
   });
+
+  it("handles invalid or non-object JSON from OSV /query and /querybatch gracefully", async () => {
+    const htmlFetch: FetchLike = async () =>
+      new Response("<html>502 Bad Gateway</html>", { status: 200 });
+    const nullFetch: FetchLike = async () =>
+      new Response("null", { status: 200, headers: { "Content-Type": "application/json" } });
+
+    await expect(
+      checkVulns({ ecosystem: "npm", packageName: "hono", version: "4.6.0", fetcher: htmlFetch }),
+    ).rejects.toThrow(/invalid json/i);
+    await expect(
+      checkVulns({ ecosystem: "npm", packageName: "hono", version: "4.6.0", fetcher: nullFetch }),
+    ).rejects.toThrow(/invalid json/i);
+
+    const sixItems = Array.from({ length: 6 }, (_, i) => ({
+      ecosystem: "npm",
+      packageName: `pkg-${i}`,
+      version: "1.0.0",
+    }));
+
+    const batchHtml = await checkVulnsBatch(sixItems, { fetcher: htmlFetch });
+    expect(batchHtml).toHaveLength(6);
+    for (const entry of batchHtml) {
+      expect("error" in entry && /invalid json/i.test(entry.error)).toBe(true);
+    }
+
+    const batchNull = await checkVulnsBatch(sixItems, { fetcher: nullFetch });
+    expect(batchNull).toHaveLength(6);
+    for (const entry of batchNull) {
+      expect("error" in entry && /invalid json/i.test(entry.error)).toBe(true);
+    }
+  });
+
+  it("reports malformed OSV structures as errors while preserving valid empty responses and sibling items", async () => {
+    const emptyObjFetch: FetchLike = async () =>
+      new Response(JSON.stringify({}), { status: 200 });
+    const emptyArrFetch: FetchLike = async () =>
+      new Response(JSON.stringify({ vulns: [] }), { status: 200 });
+    expect(
+      (await checkVulns({ ecosystem: "npm", packageName: "hono", version: "4.6.0", fetcher: emptyObjFetch })).total,
+    ).toBe(0);
+    expect(
+      (await checkVulns({ ecosystem: "npm", packageName: "hono", version: "4.6.0", fetcher: emptyArrFetch })).total,
+    ).toBe(0);
+
+    for (const badPayload of [
+      { vulns: {} },
+      { vulns: null },
+      { vulns: [null] },
+      { vulns: [{}] },
+    ]) {
+      const badFetch: FetchLike = async () =>
+        new Response(JSON.stringify(badPayload), { status: 200 });
+      await expect(
+        checkVulns({ ecosystem: "npm", packageName: "hono", version: "4.6.0", fetcher: badFetch }),
+      ).rejects.toThrow(/invalid|malformed/i);
+    }
+
+    const sixItems = Array.from({ length: 6 }, (_, i) => ({
+      ecosystem: "npm",
+      packageName: `pkg-${i}`,
+      version: "1.0.0",
+    }));
+
+    const badResultsFetch: FetchLike = async () =>
+      new Response(JSON.stringify({ results: {} }), { status: 200 });
+    const batchBadResults = await checkVulnsBatch(sixItems, { fetcher: badResultsFetch });
+    expect(batchBadResults).toHaveLength(6);
+    for (const entry of batchBadResults) {
+      expect("error" in entry && /invalid results/i.test(entry.error)).toBe(true);
+    }
+
+    const hydratedUrls: string[] = [];
+    const mixedBatchFetch: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/querybatch")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { vulns: [{ id: "GHSA-missing-id", modified: "2026-01-01T00:00:00Z" }] },
+              {},
+              null,
+              { vulns: {} },
+              { vulns: [null, { id: "GHSA-should-not-hydrate" }] },
+              // index 5 intentionally omitted (short results array)
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      hydratedUrls.push(url);
+      if (url.endsWith("/vulns/GHSA-missing-id")) {
+        // Malformed detail response missing required string `id`
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const mixed = await checkVulnsBatch(sixItems, { fetcher: mixedBatchFetch });
+    expect(mixed).toHaveLength(6);
+    // Index 0: valid ref, malformed /vulns detail falls back to placeholder without TypeError
+    expect("error" in mixed[0]).toBe(false);
+    if (!("error" in mixed[0])) {
+      expect(mixed[0].total).toBe(1);
+      expect(mixed[0].vulns[0].id).toBe("GHSA-missing-id");
+    }
+    // Index 1: legitimate empty `{}` remains a clean 0-vuln result
+    expect("error" in mixed[1]).toBe(false);
+    if (!("error" in mixed[1])) {
+      expect(mixed[1].total).toBe(0);
+    }
+    // Indices 2..5: malformed/missing entries become per-item errors
+    expect("error" in mixed[2] && /malformed result entry/i.test(mixed[2].error)).toBe(true);
+    expect("error" in mixed[3] && /malformed vulns list/i.test(mixed[3].error)).toBe(true);
+    expect("error" in mixed[4] && /malformed vulnerability reference/i.test(mixed[4].error)).toBe(true);
+    expect("error" in mixed[5] && /omitted result entry/i.test(mixed[5].error)).toBe(true);
+    // Malformed ref item was excluded from hydration
+    expect(hydratedUrls.some((u) => u.includes("GHSA-should-not-hydrate"))).toBe(false);
+  });
 });

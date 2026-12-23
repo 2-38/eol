@@ -626,4 +626,67 @@ describe("REST API endpoints & discovery", () => {
     expect(literalBody.package).toBe("foo%bar");
     expect(literalBody.total).toBe(0);
   });
+
+  it("isolates malformed audit items and non-string fields without crashing POST /v1/audit or MCP audit_stack", async () => {
+    const mixedItems = [
+      null,
+      "nodejs",
+      { product: 123 },
+      { product: "nodejs", version: 20 },
+      { product: "nodejs", package: "hono" },
+      { product: "nodejs", version: "20.18.1" },
+    ];
+
+    const jsonRes = await app.request("/v1/audit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items: mixedItems }),
+    });
+    expect(jsonRes.status).toBe(200);
+    const body = (await jsonRes.json()) as {
+      total: number;
+      summary: { eolCount: number };
+      items: Array<{
+        eol?: { product: string; status: string };
+        vulns?: { error?: string };
+        error?: string;
+      }>;
+    };
+    expect(body.total).toBe(6);
+    expect(body.items[0]?.error).toBeTruthy();
+    expect(body.items[1]?.error).toBeTruthy();
+    expect(body.items[2]?.error).toMatch(/product/i);
+    expect(body.items[3]?.error).toMatch(/version/i);
+    expect(body.items[4]?.eol?.product).toBe("nodejs");
+    expect(body.items[4]?.error).toMatch(/ecosystem/i);
+    expect(body.items[5]?.eol).toMatchObject({ product: "nodejs", status: "EOL" });
+    expect(body.summary.eolCount).toBe(1);
+
+    const mdRes = await app.request("/v1/audit?format=md", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items: mixedItems }),
+    });
+    expect(mdRes.status).toBe(200);
+    const md = await mdRes.text();
+    expect(md).toContain("# Stack EOL & OSV Audit");
+    expect(md).toContain("`20.18.1`");
+
+    const mcpRes = await app.request("/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 99,
+        method: "tools/call",
+        params: { name: "audit_stack", arguments: { items: mixedItems } },
+      }),
+    });
+    expect(mcpRes.status).toBe(200);
+    const mcpJson = (await mcpRes.json()) as {
+      result: { isError?: boolean; content: Array<{ text: string }> };
+    };
+    expect(mcpJson.result.isError).toBeUndefined();
+    expect(mcpJson.result.content[0].text).toContain("`20.18.1`");
+  });
 });

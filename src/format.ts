@@ -191,9 +191,11 @@ export function formatAuditMarkdown(res: AuditResult): string {
       }
     }
     const target = targetParts.join(" / ") || "(invalid)";
-    const ver = item.input.version
-      ? `\`${escapeCell(item.input.version)}\``
-      : "-";
+    const rawVersion =
+      item.input && typeof item.input === "object" && typeof item.input.version === "string"
+        ? item.input.version.trim()
+        : "";
+    const ver = rawVersion ? `\`${escapeCell(rawVersion)}\`` : "-";
 
     let eolStatus = "-";
     let eolDate = "-";
@@ -235,7 +237,11 @@ export function formatAuditMarkdown(res: AuditResult): string {
         vulnCol += ` (base version only: \`${escapeCell(item.vulns.version)}\`)`;
       }
     } else if (item.error) {
-      eolStatus = escapeCell(item.error);
+      if (item.eol) {
+        vulnCol = `Err: ${escapeCell(item.error.slice(0, 40))}`;
+      } else {
+        eolStatus = escapeCell(item.error);
+      }
     }
 
     lines.push(
